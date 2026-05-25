@@ -1,0 +1,50 @@
+# Hierarchical CEM planner for HWM — paper Table 10 (Push-T).
+#
+# d=50 default (the headline difficulty in the paper). For d=25 / d=75
+# override `high_solver.*` and `low_solver.*` from CLI or use a sibling
+# yaml.
+#
+# Paper Table 10 (Push-T):
+#   d=25: HIGH elites=10  iters=20  samples=900   var_ema=0   predH=2
+#         LOW  elites=10  iters=30  samples=300   var_ema=0   pred_h=5  k=5
+#   d=50: HIGH elites=10  iters=40  samples=1500  var_ema=0.9 predH=4
+#         LOW  elites=10  iters=20  samples=900   var_ema=0.8 pred_h=5  k=5
+#   d=75: HIGH elites=10  iters=20  samples=1200  var_ema=0.9 predH=5
+#         LOW  elites=10  iters=20  samples=1200  var_ema=0.8 pred_h=5  k=5
+
+_target_: stable_worldmodel.solver.hierarchical.HierarchicalSolver
+model: ???
+z_dim: 8                              # [Decisions §1.1]
+device: "cuda"
+
+# HIGH-level CEM (over latent macro-actions, dim=z_dim=8).
+# CEMSolver kwargs: batch_size, num_samples, var_scale, n_steps, topk, device, seed.
+# `horizon` is set via PlanConfig at configure-time.
+high_solver:
+  batch_size: 1
+  num_samples: 1500                   # [paper Table 10 d=50]
+  topk: 10                            # [paper Table 10] elites=10
+  n_steps: 40                         # [paper Table 10 d=50]
+  var_scale: 1.0                      # [Decisions §3.1] init std (paper silent)
+  var_ema: 0.9                        # [paper Table 10 d=50] HIGH var EMA
+  device: "cuda"
+  seed: ${seed}
+  horizon: 4                          # [paper Table 10 d=50] predH=4
+  # Empirical per-dim cold-start prior. Declared here as null so eval_wm.py
+  # can inject auto_z_prior values without hitting OmegaConf struct mode.
+  # When set, CEMSolver samples cold-start from N(prior_mean, prior_std) per
+  # dim and var_scale is ignored for the cold start. See pusht_hwm.yaml
+  # `auto_z_prior` block and scripts/plan/eval_wm.py for the injection path.
+  prior_mean: null
+  prior_std: null
+
+# LOW-level CEM (over primitive actions; horizon = predh).
+low_solver:
+  batch_size: 1
+  num_samples: 900                    # [paper Table 10 d=50]
+  topk: 10                            # [paper Table 10]
+  n_steps: 20                         # [paper Table 10 d=50]
+  var_scale: 1.0                      # [Decisions §3.1]
+  var_ema: 0.8                        # [paper Table 10 d=50] LOW var EMA
+  device: "cuda"
+  seed: ${seed}

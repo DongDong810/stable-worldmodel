@@ -1,4 +1,6 @@
+import json
 from collections import OrderedDict
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 
@@ -20,6 +22,12 @@ from transformers import (
     AutoModelForImageClassification,
     AutoVideoProcessor,
 )
+
+# Enable TF32 on Tensor-Core-equipped GPUs (RTX A6000, A100, etc.).
+# PyTorch 2.x default is 'highest' (= disables TF32, slow on Ampere+).
+# 'high' = TF32 matmul: ~2-3× speedup on A6000 with negligible precision loss.
+# AMP (precision: 16-mixed) only covers a subset of ops; this covers fp32 matmul.
+torch.set_float32_matmul_precision('high')
 
 # fmt: off
 ENCODER_CONFIGS = {
@@ -343,40 +351,83 @@ def run(cfg):
         },
     )
 
-    # --- Training ---
-    run_id = cfg.get('subdir') or ''
+    # --- Run dir layout (NEW convention, 2026-05-01 onward) ---
+    # ONE folder per training run, under <STABLEWM_HOME>/checkpoints/.
+    # Folder name: <DATE>__<RUN_NAME> (e.g., "2026-04-29__dino_wm_v1").
+    # Everything (ckpt, config, lightning_logs, wandb local cache, hydra)
+    # lives inside that folder — no scattering across $EXP_ROOT.
+    #
+    # ``run_id`` is preferably set by the launcher (prejepa.sh) so the shell
+    # and python agree on the same path. Falls back to computing here if the
+    # script is invoked directly.
+    raw_name = cfg.get('subdir') or cfg.get('output_model_name') or 'unnamed'
+    run_id = cfg.get('run_id') or (
+        f"{datetime.now().strftime('%Y-%m-%d')}__{raw_name}"
+    )
     run_dir = Path(
         swm.data.utils.get_cache_dir(sub_folder='checkpoints'), run_id
     )
+    if run_dir.exists() and any(p for p in run_dir.iterdir() if p.suffix == '.pt'):
+        # Block silent overwrite of a previous run that already has weights.
+        # Allow continuing if folder exists but only has logs/configs (resume).
+        logging.warning(
+            f'Run dir already has .pt weights: {run_dir}. '
+            'Continuing — per-epoch save may overwrite. '
+            'Bump the run name (e.g., `_v2`) to start fresh.'
+        )
     run_dir.mkdir(parents=True, exist_ok=True)
     logging.info(f'Run ID: {run_id}')
+    logging.info(f'Run dir: {run_dir}')
 
+    # Config: write yaml (full hydra) AND json (load_pretrained-friendly).
     with open(run_dir / 'config.yaml', 'w') as f:
         OmegaConf.save(cfg, f)
+    with open(run_dir / 'config.json', 'w') as f:
+        json.dump(OmegaConf.to_container(cfg, resolve=True), f, indent=2)
 
     logger = None
     if cfg.wandb.enable:
+        # save_dir → wandb local cache lives inside run_dir as well.
         logger = WandbLogger(
-            name='dino_wm',
+            name=cfg.wandb.get('name', 'dino_wm'),
             project=cfg.wandb.project,
             entity=cfg.wandb.entity,
-            resume='allow' if run_id else None,
-            id=run_id or None,
+            save_dir=str(run_dir),
+            resume='allow',
+            id=run_id,
             log_model=False,
         )
         logger.log_hyperparams(OmegaConf.to_container(cfg))
 
+    # ModelCheckpoint: explicit Lightning auto-ckpt INTO our run_dir as
+    # full_state.ckpt (otherwise Lightning's default writes to
+    # <default_root_dir>/lightning_logs/version_0/checkpoints/...).
+    every_n = int(cfg.trainer.pop('checkpoint_every_n_epochs', 5))
+    callbacks = [
+        SaveCkptCallback(
+            run_name=run_id,             # per-epoch .pt → run_dir/weights_epoch_<N>.pt
+            cfg=cfg,
+            epoch_interval=every_n,
+        ),
+        pl.pytorch.callbacks.ModelCheckpoint(
+            dirpath=str(run_dir),
+            filename='full_state',       # → full_state.ckpt
+            every_n_epochs=every_n,
+            save_top_k=1,                # only the latest (saves disk)
+            save_last=False,
+        ),
+        pl.pytorch.callbacks.LearningRateMonitor(logging_interval='step'),
+    ]
+
+    # NOTE: `CPUOffloadCallback` is auto-registered by stable_pretraining via
+    # the `stablepretraining_callbacks` entry point in newer versions; adding
+    # it manually here causes Lightning's _validate_callbacks_list to fail
+    # with "Found more than one stateful callback of type `CPUOffloadCallback`".
+    # Keep only our project-specific callbacks.
     trainer = pl.Trainer(
         **cfg.trainer,
-        callbacks=[
-            spt.callbacks.CPUOffloadCallback(),
-            SaveCkptCallback(
-                run_name=cfg.output_model_name,
-                cfg=cfg,
-                epoch_interval=5,
-            ),
-            pl.pytorch.callbacks.LearningRateMonitor(logging_interval='step'),
-        ],
+        default_root_dir=str(run_dir),   # lightning_logs/, hparams.yaml → run_dir
+        callbacks=callbacks,
         num_sanity_val_steps=1,
         logger=logger,
         enable_checkpointing=True,
@@ -386,7 +437,7 @@ def run(cfg):
         trainer=trainer,
         module=world_model,
         data=spt.data.DataModule(train=train_loader, val=val_loader),
-        ckpt_path=run_dir / f'{cfg.output_model_name}_weights.ckpt',
+        ckpt_path=run_dir / 'full_state.ckpt',   # resume from here if it exists
     )
     manager()
 

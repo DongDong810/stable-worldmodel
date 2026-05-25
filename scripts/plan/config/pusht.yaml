@@ -18,7 +18,9 @@ dataset:
     - state
 
 seed: 42
-policy: random # ckpt name or random
+policy: random            # ckpt folder name under $STABLEWM_HOME/checkpoints/, or 'random'
+policy_epoch: latest      # 'latest' | 'best' | <int>  (which weights_epoch_<N>.pt to load)
+save_videos: true         # write per-episode mp4 to <eval_run_dir>/videos/
 
 plan_config:
   horizon: 5
@@ -49,3 +51,8 @@ bf16: false
 
 output:
   filename: pusht_results.txt
+  # How to persist per-run results on disk.
+  #   end          — one aggregate file at output.filename (current behavior).
+  #   per_episode  — one file per episode under <eval_run>/episodes/, plus a
+  #                  single config.yaml dump at the run root.
+  save_mode: end

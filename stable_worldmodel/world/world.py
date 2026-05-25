@@ -457,6 +457,13 @@ class World:
             'seeds': init_state.get('seed'),
         }
         frames: dict[int, list] = defaultdict(list) if video else None
+        # Per-step trajectory data for analysis/visualization (always collected
+        # when video is enabled; cheap dict-of-arrays). Each list collects one
+        # entry per step. Keys are info-dict keys we know exist for PushT-like
+        # envs (block_pose, pos_agent, goal_state). Missing keys → empty list.
+        traj: dict[int, dict[str, list]] = (
+            defaultdict(lambda: defaultdict(list)) if video else None
+        )
 
         def on_step(world):
             world.infos.update(deepcopy(goal_snapshot))
@@ -466,6 +473,23 @@ class World:
                     f = world.infos['pixels'][i]
                     frame = f[-1] if f.ndim > 3 else f
                     frames[i].append(np.asarray(frame).copy())
+                for k in ('block_pose', 'pos_agent', 'goal_state'):
+                    arr = world.infos.get(k)
+                    if arr is None:
+                        continue
+                    for i in range(world.num_envs):
+                        v = arr[i]
+                        # Take the last timestep slice if stacked (B, T, ...).
+                        if hasattr(v, 'ndim') and v.ndim > 1:
+                            v = v[-1]
+                        traj[i][k].append(np.asarray(v).copy())
+                # success step: record the first step at which terminated=True
+                for i in range(world.num_envs):
+                    if (
+                        world.terminateds[i]
+                        and 'success_step' not in traj[i]
+                    ):
+                        traj[i]['success_step'] = len(frames[i]) - 1
 
         self._run(max_steps=eval_budget, mode=mode, on_step=on_step)
 
@@ -474,8 +498,26 @@ class World:
         )
         if frames:
             Path(video).mkdir(parents=True, exist_ok=True)
-            for env_idx, f in frames.items():
-                _save_video(Path(video) / f'env_{env_idx}.mp4', f)
+            # Surface trajectory data so callers (e.g., eval_wm.py) can do
+            # post-hoc visualization without re-running the env.
+            # We DON'T write raw env_<i>.mp4 here — the caller is expected
+            # to render annotated videos from these arrays (avoids writing
+            # the same video twice). If you really want raw mp4s, do
+            # ``for i, f in results['frames'].items(): _save_video(...)``
+            # at the call site.
+            results['frames'] = {
+                k: np.stack(v, axis=0) if v else np.empty((0,))
+                for k, v in frames.items()
+            }
+            results['trajectories'] = {
+                env_idx: {
+                    k: (np.stack(v, axis=0)
+                        if isinstance(v, list) and v
+                        else v)
+                    for k, v in d.items()
+                }
+                for env_idx, d in traj.items()
+            }
         return results
 
 

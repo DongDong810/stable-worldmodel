@@ -453,6 +453,32 @@ class PushT(gym.Env):
                         goal_points,
                     )
 
+            # Draw agent goal pose as a green ring (outlined circle) at
+            # ``self.goal_state[:2]`` if available. eval_state's ``pos_diff``
+            # is the joint 4D L2 norm of (agent_xy_diff, block_xy_diff), so
+            # the agent goal contributes ~half the success criterion. Without
+            # this ring users see only the block silhouette and can't reason
+            # about the full criterion. Outline (not fill) so it's visually
+            # distinct from the live red agent.
+            if self.goal_state is not None and len(self.goal_state) >= 2:
+                # Find the agent's radius from its pymunk Circle shape.
+                agent_radius = 15
+                for s in self.agent.shapes:
+                    if isinstance(s, pymunk.Circle):
+                        agent_radius = int(s.radius)
+                        break
+                ag_pg = pymunk.pygame_util.to_pygame(
+                    (float(self.goal_state[0]), float(self.goal_state[1])),
+                    draw_options.surface,
+                )
+                pygame.draw.circle(
+                    canvas,
+                    self.variation_space['goal']['color'].value,
+                    (int(ag_pg[0]), int(ag_pg[1])),
+                    agent_radius,
+                    width=2,    # outline only (ring)
+                )
+
         # change agent color
         self._set_body_color(
             self.agent, self.variation_space['agent']['color'].value.tolist()
@@ -528,6 +554,17 @@ class PushT(gym.Env):
 
     def _set_goal_state(self, goal_state):
         self.goal_state = goal_state
+        # Also update ``self.goal_pose`` (the BLOCK goal pose used for
+        # rendering the green silhouette). Without this, the silhouette stays
+        # at the ``variation_space`` default while ``eval_state`` judges
+        # against ``goal_state`` from the dataset — visually misleading
+        # (block can look far from green but still be close to the real
+        # target). goal_pose layout = (block_x, block_y, block_angle).
+        if len(goal_state) >= 5:
+            self.goal_pose = np.array(
+                [goal_state[2], goal_state[3], goal_state[4]],
+                dtype=np.float64,
+            )
 
     def _setup(self):
         ## create the space with physics

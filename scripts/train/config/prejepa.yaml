@@ -67,5 +67,6 @@ wandb:
   enable: false
   project: swm
   entity: stable-worldmodel
+  name: dino_wm   # wandb run name (overridable via CLI: wandb.name=...)
 
 dump_object: true

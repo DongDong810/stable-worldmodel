@@ -1,0 +1,93 @@
+# LeWM-HWM bilevel-CEM evaluation on Push-T (Phase-1: frozen LeWM L1 + trainable HWM L2).
+#
+# Mirrors `pusht_hwm.yaml` but switches `model_kind: lewm_hwm` so eval_wm.py
+# loads via `ours.training.lewm_hwm_build.load_lewm_hwm_from_run`. Solver and
+# all plan/dataset/world settings are identical to the HWM eval — the only
+# difference is L1 (LeWM ViT-tiny, CLS-as-patch P=1, D=192) vs HWM's
+# DINOv2-patch L1.
+
+defaults:
+  - launcher: local
+  - solver: hierarchical_cem            # paper Table 10 (HWM bilevel)
+  - _self_
+
+# Tells eval_wm.py to use load_lewm_hwm_from_run (ours.training.lewm_hwm_build).
+model_kind: lewm_hwm
+
+# --- CEM HIGH-level empirical cold-start prior (Phase-2 Step 1; deep-merges
+# onto `solver: hierarchical_cem`). The HIGH solver cold-starts the z_macro
+# search; by default it samples z_macro ~ N(mean=0, std=var_scale) per dim
+# (solver/cem.py init_action_distrib — `var` IS the std). The trained
+# ActionEncoder's z_macro is NOT zero-mean isotropic: per-dim means span
+# -1.40..+0.65, per-dim std 1.78..3.81. A zero-mean isotropic cold start
+# places early CEM candidates off the trained manifold (Phase-1 diagnostic
+# D2: macro-action OOD). prior_mean / prior_std make CEM cold-start each dim
+# from the empirical N(prior_mean_d, prior_std_d) instead.
+#
+# Source: run 2026-05-19__18-26-47__lewm_hwm_pusht / weights_best.pt, 6144
+# z_macro samples, via src/ours/diagnostics/verify_zmacro_distribution.py
+# (launcher scripts/lewm_hwm/08_zmacro_stats_sbatch.sh; SLURM job 1489806,
+# 2026-05-21) -> zmacro_stats_best.json per_dim.{mean,std}.
+#
+# var_scale (2.87 = RMS of the per-dim std) is retained as a fallback: it is
+# IGNORED for the cold start while prior_std is set (cem.py logs this). With
+# prior_std removed, CEM reverts to the isotropic N(0, var_scale) cold start.
+# NOTE: all three values are checkpoint-specific — regenerate (08_zmacro_stats)
+# and update whenever LeWM-HWM is retrained.
+solver:
+  high_solver:
+    var_scale: 2.87
+    prior_mean: [-1.404620, 0.650312, -0.927465, -0.513167, -0.152874, -1.031655, -0.455817, -0.012873]
+    prior_std: [3.421013, 1.883985, 2.775991, 2.652005, 1.866887, 3.806997, 1.784122, 3.571882]
+
+world:
+  env_name: swm/PushT-v1
+  num_envs: ${eval.num_eval}
+  max_episode_steps: ???                # >= eval_budget
+  history_size: 1
+  frame_skip: 1
+
+dataset:
+  stats: ${eval.dataset_name}
+  keys_to_cache:
+    - action
+    - proprio
+    - state
+
+seed: 42
+policy: random                          # ckpt folder under $STABLEWM_HOME/checkpoints/
+policy_epoch: best                      # weights_best.pt (lowest validate/loss)
+save_videos: true
+
+# LOW-level plan length and replan stride. Paper Table 10 (Push-T): k=5,
+# pred_h=5. PlanConfig.horizon -> LOW horizon; receding_horizon -> k.
+# action_block: dino_wm convention (one "step" = `frameskip` raw actions).
+plan_config:
+  horizon: 5                            # [paper Table 10] pred_h=5
+  receding_horizon: 5                   # [paper Table 10] k=5
+  action_block: 5                       # frameskip
+
+# evaluation from dataset (replay expert trajectories)
+eval:
+  num_eval: 50
+  goal_offset_steps: 50                 # [paper §3.2] d=50 for headline number
+  eval_budget: 50
+  img_size: 224
+  dataset_name: pusht_expert_train
+  callables:
+    - method: _set_state
+      args:
+        state:
+          value: state
+    - method: _set_goal_state
+      args:
+        goal_state:
+          value: goal_state
+
+compile: false
+bf16: false
+
+output:
+  filename: pusht_lewm_hwm_results.txt
+  # See pusht.yaml for save_mode semantics.
+  save_mode: end

@@ -61,8 +61,12 @@ def run(cfg: DictConfig):
 
     # create world environment
     cfg.world.max_episode_steps = 2 * cfg.eval.eval_budget
+    # See eval_wm.py — strip vestigial config keys that gym.make rejects.
+    world_kwargs = OmegaConf.to_container(cfg.world, resolve=True)
+    for stale in ('history_size', 'frame_skip'):
+        world_kwargs.pop(stale, None)
     world = swm.World(
-        **cfg.world, image_shape=(224, 224), render_mode='rgb_array'
+        **world_kwargs, image_shape=(224, 224), render_mode='rgb_array'
     )
 
     # create the transform
@@ -107,13 +111,24 @@ def run(cfg: DictConfig):
     else:
         policy = swm.policy.RandomPolicy()
 
-    results_path = (
-        Path(
-            swm.data.utils.get_cache_dir(sub_folder='checkpoints'), cfg.policy
-        ).parent
-        if cfg.policy != 'random'
-        else Path(__file__).parent
+    # Eval results go in <STABLEWM_HOME>/eval/<DATE>__<EVAL_NAME>/.
+    # Override via Hydra CLI: ``+eval_name=my_name``.
+    from datetime import datetime as _dt
+    eval_name = cfg.get('eval_name')
+    if not eval_name:
+        policy_str = cfg.policy if cfg.policy != 'random' else 'random'
+        policy_safe = str(policy_str).replace('/', '_')
+        eval_name = f'{policy_safe}__{cfg.eval.dataset_name}'
+    # Folder name: <DATE>__<HH-MM-SS>__<eval_name> — timestamp included so
+    # repeated eval runs of the same policy/dataset don't overwrite each other.
+    eval_run_id = (
+        f"{_dt.now().strftime('%Y-%m-%d__%H-%M-%S')}__{eval_name}"
     )
+    results_path = Path(
+        swm.data.utils.get_cache_dir(), 'eval', eval_run_id
+    )
+    results_path.mkdir(parents=True, exist_ok=True)
+    print(f'[eval] writing results to: {results_path}')
 
     # sample the episodes and the starting indices
     episode_len = get_episodes_length(dataset, ep_indices)
@@ -154,17 +169,24 @@ def run(cfg: DictConfig):
 
     world.set_policy(policy)
 
+    # Per-episode video output (off via cfg.save_videos=false)
+    video_dir = results_path / 'videos' if cfg.get('save_videos', True) else None
+    if video_dir is not None:
+        video_dir.mkdir(parents=True, exist_ok=True)
+
     start_time = time.time()
-    metrics = world.evaluate_from_dataset(
-        dataset,
+    # See eval_wm.py — public API is world.evaluate(dataset=...);
+    # `goal_offset_steps`→`goal_offset`, `video_path`→`video`.
+    metrics = world.evaluate(
+        dataset=dataset,
         start_steps=eval_start_idx.tolist(),
-        goal_offset_steps=cfg.eval.goal_offset_steps,
+        goal_offset=cfg.eval.goal_offset_steps,
         eval_budget=cfg.eval.eval_budget,
         episodes_idx=eval_episodes.tolist(),
         callables=OmegaConf.to_container(
             cfg.eval.get('callables'), resolve=True
         ),
-        video_path=results_path,
+        video=str(video_dir) if video_dir is not None else None,
     )
     end_time = time.time()
 

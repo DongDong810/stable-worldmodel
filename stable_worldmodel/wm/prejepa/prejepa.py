@@ -2,6 +2,20 @@ import torch
 import torch.nn.functional as F
 from einops import rearrange, repeat
 
+# Re-export sibling-module classes so that callers using either of these
+# resolution paths see them:
+#   1. `from stable_worldmodel.wm.prejepa import CausalPredictor`  (package)
+#   2. `swm.wm.prejepa.CausalPredictor`  (Python sometimes shadows
+#      the package with the same-named submodule when the parent uses
+#      `from .prejepa import *` — workaround for that namespace edge case)
+from .module import (  # noqa: F401
+    Embedder,
+    CausalPredictor,
+    FeedForward,
+    Attention,
+    Transformer,
+)
+
 
 class PreJEPA(torch.nn.Module):
     def __init__(

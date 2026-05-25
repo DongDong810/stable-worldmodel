@@ -1,0 +1,124 @@
+# HWM (Zhang et al. 2026) training config — Push-T port on top of DINO-WM.
+#
+# Schema sources:
+#   Paper   = Zhang et al. 2026 "Hierarchical Planning with Latent World Models"
+#   Decisions = docs/hwm_dino_wm_decisions_outside_paper.md
+#
+# Field comments tag every value with one of:
+#   [paper Table 7]    paper-pinned (Push-T row)
+#   [paper §B.3]       paper-pinned in prose
+#   [Decisions §X.Y]   our decision (paper-silent)
+#   [REQUIRED]         user must supply at run time
+
+defaults:
+  - _self_
+  - launcher: local
+
+hydra:
+  job:
+    chdir: true
+
+# --- Run ---
+output_model_name: pusht_hwm
+subdir: null
+run_id: null                           # override at CLI: run_id=<id> to resume
+seed: 42
+
+# --- Pretrained L1 (frozen) ---
+pretrained_l1_run: ???                 # [REQUIRED] path/run-id of frozen L1 ckpt
+l1_epoch: latest                       # [Decisions §4] best/latest L1 ckpt to load
+
+# --- Data ---
+dataset_name: pusht_expert_train_video
+cache_dir: null
+# n_steps: total raw frames the dataloader pulls per sample. For HWM the
+# trajectory slicer samples a segment of variable length up to seg_max_raw
+# (paper §B.3) plus history padding; here we leave the default at the L1
+# value and let the slicer further crop. (Final value to be re-confirmed
+# when the slicer is wired in by a later agent.)
+n_steps: ${eval:'${seg_max_raw} + ${wm.history_size} * ${frameskip}'}
+frameskip: 5                           # [paper §B.3]
+
+batch_size: 128                        # [paper Table 7]
+num_workers: 16
+train_split: 0.9
+
+# --- HWM geometry ---
+num_patches: 256                       # [paper §B.3] (224/14)^2
+num_waypoints: 5                       # [paper §B.3]  N=5
+seg_min_raw: 25                        # [paper §B.3]  segment length lower bound (raw frames)
+seg_max_raw: 70                        # [paper §B.3]  segment length upper bound (raw frames)
+max_chunk_dwm_steps: 14                # [Decisions §1.5] = seg_max_raw / frameskip
+z_dim: 8                               # [Decisions §1.1] Push-T latent macro-action dim
+
+# --- L1 reuse ---
+wm:
+  history_size: 3                      # [Decisions §1.8] matches public DINO-WM Push-T ckpt
+
+# --- L1 latent dim — the L2 predicts the FROZEN L1 latent z = E(s) directly
+# (paper §2.5 Eq. 1). 'in_dim' is the L2 predict/target dim; HighLevelPredictor
+# maps in_dim <-> l2.emb_dim internally (in_embed / out_head). The trainable
+# L2VisualProjector was removed — see docs/diagnosis/hwm_planner_rootcause.md §13.
+# (Key name kept as 'l2_projector' for config back-compat; build_hwm reads it.)
+l2_projector:
+  in_dim: 384                          # [paper §B.3] DINOv2 ViT-S/14 token dim
+
+# --- L2 ViT (P^(2)) — paper Table 7 (Push-T row) ---
+l2:
+  emb_dim: 768                         # [paper Table 7]
+  depth: 10                            # [paper Table 7]
+  heads: 12                            # [paper Table 7]
+  mlp_dim: 3072                        # [paper Table 7]
+  dim_head: 64                         # [Decisions §1.5] = 768 / 12
+  z_emb_hidden: 768                    # [Decisions §1.5]
+  dropout: 0.0                         # [Decisions §2.3] L2 ViT dropout (mirrors L1 vit.yaml)
+
+# --- ActionEncoder A_psi — Decisions §1.2 (paper-silent details) ---
+action_encoder:
+  action_dim: 10                       # [paper §B.3] 5 frameskip * 2-D primitives
+  max_chunk_len: ${max_chunk_dwm_steps}
+  emb_dim: 384                         # [Decisions §1.2]
+  depth: 2                             # [Decisions §1.2]
+  heads: 8                             # [Decisions §1.2]
+  mlp_dim: 1024                        # [Decisions §1.2]
+  z_dim: ${z_dim}
+  head_hidden: 1024                    # [Decisions §1.2]
+  dropout: 0.1                         # [Decisions §1.2]
+
+# --- Optimizer / schedule (Decisions §2 — inherit DINO-WM defaults) ---
+optimizer:
+  type: AdamW                          # [Decisions §2.1]
+  lr: 5.0e-4                           # [Decisions §2.2] L2 predictor + A_psi share same LR
+  weight_decay: 0.0                    # [Decisions §2.1]
+# No LR schedule, no warmup, no grad clip [Decisions §2.3].
+
+# --- Loss weights — paper Table 7 (Push-T row) ---
+loss:
+  gamma_tf: 1.0                        # [paper Table 7]
+  gamma_roll: 0.0                      # [paper Table 7]
+# (No proprio loss at L2 for Push-T — Decisions §1.3.)
+
+# --- Trainer ---
+trainer:
+  max_epochs: 500                      # [paper Table 7]
+  strategy: ddp
+  devices: auto
+  accelerator: gpu
+  precision: bf16-mixed                # [Stability] bf16 has fp32 exponent range; fp16 overflows Linear/attn with unconstrained weights
+  gradient_clip_val: 1.0              # [Stability] prevents weight magnitude growth → fp16/bf16 overflow; standard for transformers
+  checkpoint_every_n_epochs: 10
+
+# --- Early stopping (added 2026-05-22) ---
+# The prior HWM run overfit hard (best validate/loss at epoch 13 of 500).
+# Stop once validate/loss has not improved for this many epochs; the best
+# checkpoint (weights_best.pt) is kept by _SaveBestCkptCallback.
+early_stop_patience: 30
+
+# --- Logging ---
+wandb:
+  enable: false
+  project: swm
+  entity: kdyun01-
+  name: hwm_pusht
+
+dump_object: true

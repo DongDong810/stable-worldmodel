@@ -1,5 +1,6 @@
 from .cem import CEMSolver
 from .gd import GradientSolver
+from .hierarchical import HierarchicalSolver
 from .icem import ICEMSolver
 from .lagrangian import LagrangianSolver
 from .mppi import MPPISolver
@@ -14,4 +15,5 @@ __all__ = [
     'PGDSolver',
     'MPPISolver',
     'LagrangianSolver',
+    'HierarchicalSolver',
 ]

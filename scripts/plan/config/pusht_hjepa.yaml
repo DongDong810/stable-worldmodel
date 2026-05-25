@@ -1,0 +1,85 @@
+# H-JEPA (LeWM-refactor base + HWM-style L2) hierarchical-CEM evaluation on Push-T.
+#
+# Mirrors `pusht_hwm.yaml` (paper Table 10 d=50 default) but switches
+# `model_kind: hjepa` so eval_wm.py loads via load_hjepa_from_run.
+#
+# Compatible with HierarchicalSolver as-is: HJEPA.encode writes
+# `info['emb_l2']` alias to `info['emb']` so the solver's `_ensure_encoded`
+# path works unchanged. D=192 unified between L1/L2 patch latents (no
+# L2VisualProjector lift needed — HJEPA.l2_projector = nn.Identity()).
+
+defaults:
+  - launcher: local
+  - solver: hierarchical_cem            # paper Table 10 hierarchical CEM
+  - _self_
+
+# eval_wm.py uses this to dispatch to load_hjepa_from_run (vs hwm/dinowm).
+model_kind: hjepa
+
+world:
+  env_name: swm/PushT-v1
+  num_envs: ${eval.num_eval}
+  max_episode_steps: ???                # >= eval_budget
+  history_size: 1                       # env-side history (separate from wm)
+  frame_skip: 1                         # env-side; H-JEPA data pipeline groups internally
+
+dataset:
+  stats: ${eval.dataset_name}
+  keys_to_cache:
+    - action
+    - proprio
+    - state
+
+seed: 42
+
+# Policy run name — folder under $STABLEWM_HOME/checkpoints/.
+# Example: "2026-05-14__20-19-15__pusht__hjepa__v2_sig03"
+# Override via CLI: policy=<run_id>
+policy: random
+policy_epoch: best                      # 'best' | 'latest' | <int>
+save_videos: true
+
+# Planning hyperparams.
+# LOW horizon = predh = 5 (paper Table 10 d=50)
+# receding_horizon = k = 5
+# action_block = 5 (frameskip): 1 "macro step" of plan = 5 raw env actions
+plan_config:
+  horizon: 5                            # [paper Table 10] pred_h=5
+  receding_horizon: 5                   # [paper Table 10] k=5
+  action_block: 5                       # frameskip — must match training frameskip
+
+# Dataset-driven evaluation: replay expert trajectory start, navigate to
+# state d=50 raw frames later.
+eval:
+  num_eval: 50
+  # d=50 default — paper headline difficulty.
+  # For d=25 / d=75 override goal_offset_steps + matching solver yaml at CLI:
+  #   solver=hierarchical_cem solver.high_solver.num_samples=900 ...
+  goal_offset_steps: 50                 # [paper §3.2] d=50
+  eval_budget: 50                       # max env steps per episode
+  img_size: 224
+  dataset_name: pusht_expert_train
+  callables:
+    # Seed env state from dataset episode's chosen start step.
+    - method: _set_state
+      args:
+        state:
+          value: state
+    # Seed goal state from dataset episode's (start + goal_offset_steps).
+    - method: _set_goal_state
+      args:
+        goal_state:
+          value: goal_state
+
+compile: false
+# bf16 autocast — needed for A6000 48GB: L2 predictor FFN intermediate at
+# HIGH CEM scale (1500 samples × N*P=1280 × mlp_dim=3072) is 23 GB fp32 →
+# OOMs single allocation. bf16 halves it to ~11.5 GB → fits.
+# autocast_ctx in eval_wm.py wraps world.evaluate(), so forward passes run
+# in bf16 while model params stay fp32 (matches eval_wm.py L147-152 guidance).
+bf16: true
+
+output:
+  filename: pusht_hjepa_results.txt
+  # See pusht.yaml for save_mode semantics.
+  save_mode: end

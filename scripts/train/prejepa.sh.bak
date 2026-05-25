@@ -1,0 +1,140 @@
+#!/bin/bash
+#
+# Train DINO-WM (PreJEPA) on Push-T using stable-worldmodel framework.
+# stable-worldmodel paper §4: 20 epochs with the original DINO-WM hyperparameters.
+#
+# Usage:
+#   sbatch prejepa.sh                                                      # 20 ep, run=dino_wm
+#   sbatch prejepa.sh 100                                                  # 100 ep, run=dino_wm
+#   sbatch prejepa.sh 20 dino_wm_tf32                                      # rename ckpt subdir / wandb run
+#   sbatch prejepa.sh 20 dino_wm_bs128 batch_size=128 optimizer.lr=1e-3    # extra Hydra overrides
+#
+#   sbatch prejepa.sh 20 dino_wm_bs128 batch_size=128 optimizer.lr=1e-3 num_workers=8 trainer.precision=bf16-mixed
+#
+# Args:  EPOCHS  RUN_NAME  [extra Hydra-style overrides ...]
+#
+# Outputs:
+#   ckpt    : $STABLEWM_HOME/checkpoints/dino_wm/{weights_epoch_<N>.pt, config.yaml}
+#   logs    : $EXP_ROOT/dino_wm/<TS>_job<JID>/{.hydra/, wandb/, prejepa.log}
+#   slurm   : $EXP_ROOT/slurm_logs/<jobname>__<JID>.log
+#   wandb   : project=swm   run=swm-dino_wm   entity=kdyun01-
+
+############ Settings for sbatch #############
+
+# GPU - suma_a100 / suma_a6000 / gigabyte_a6000 / tyan_a6000 / asus_6000ada / asus_pro6000
+# GPU - gigabyte_a5000 / asus_a5000 / suma_rtx4090 / base_suma_rtx3090 / big_suma_rtx3090 / dell_rtx3090
+# QOS - a100_qos / base_qos / big_qos / pro6000_qos
+
+#SBATCH --partition=asus_pro6000
+#SBATCH --qos=pro6000_qos
+#SBATCH --job-name=swm__dino_wm
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=32G
+#SBATCH --output=/home/kdyun01/workspace/WM/experiments/stable_worldmodel/slurm_logs/%x__%A.log
+
+######### End of settings for sbatch #########
+
+set -euo pipefail
+ml purge || true
+
+# ─── env vars (sbatch shell starts clean — does NOT source ~/.bashrc) ──
+
+# Project paths
+export STABLEWM_HOME=/scratch2/kdyun01/project-WM/data/stable_worldmodel
+export HF_HOME=/home/kdyun01/workspace/_ckpt/hf_cache       # DINOv2 / HF model cache
+export TORCH_HOME=/home/kdyun01/workspace/_ckpt/torch       # torch.hub cache
+
+# Auth / secrets — NOTE: the API key below is plaintext. If this script is
+# pushed to a public fork, rotate the key. Better long-term: read from a
+# gitignored ~/.wandb_key file or set externally before sbatch.
+export WANDB_API_KEY=61e8a261c82597236927378664788a6e26f76569
+export WANDB_DISABLE_CERTIFICATE_VERIFICATION=true
+
+# Performance / robustness knobs
+export NCCL_P2P_DISABLE=1
+export NCCL_IB_DISABLE=0
+export NCCL_P2P_LEVEL=NVL
+export NCCL_TIMEOUT=14400                                    # 4 h, allows long DDP barriers
+export HDF5_USE_FILE_LOCKING=FALSE                           # NFS-hosted .h5 datasets
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True      # less fragmentation
+
+# ─── paths ──────────────────────────────────────────────────────────────
+REPO_ROOT=/home/kdyun01/workspace/WM/baselines/stable_worldmodel
+EXP_ROOT=/home/kdyun01/workspace/WM/experiments/stable_worldmodel
+
+EPOCHS="${1:-20}"           # paper-spec default
+RUN_NAME="${2:-dino_wm}"    # ckpt subdir + wandb run-name suffix
+EXTRA_ARGS=("${@:3}")       # any positional args from $3 onwards = raw Hydra overrides
+
+# ─── job info ───────────────────────────────────────────────────────────
+echo "======================== JOB INFO ========================"
+echo "Job ID:               ${SLURM_JOB_ID:-N/A}"
+echo "Job Name:             ${SLURM_JOB_NAME:-N/A}"
+echo "Node List:            ${SLURM_NODELIST:-N/A}"
+echo "Array Task ID:        ${SLURM_ARRAY_TASK_ID:-N/A}"
+echo "CPUs / Mem:           ${SLURM_CPUS_PER_TASK:-N/A} / ${SLURM_MEM_PER_NODE:-N/A}M"
+echo "CUDA_VISIBLE_DEVICES: ${CUDA_VISIBLE_DEVICES:-N/A}"
+echo "EPOCHS:               $EPOCHS"
+echo "RUN_NAME:             $RUN_NAME"
+echo "EXTRA_ARGS:           ${EXTRA_ARGS[*]:-<none>}"
+echo "STABLEWM_HOME:        $STABLEWM_HOME"
+if [[ -n "${SLURM_JOB_ID:-}" ]]; then
+    scontrol show job "$SLURM_JOB_ID" | grep -E "Partition|QOS|Gres|TimeLimit" || true
+fi
+echo "=========================================================="
+
+# ─── activate uv venv (NOT conda — stable-worldmodel uses uv) ───────────
+cd "$REPO_ROOT"
+[[ -f .venv/bin/activate ]] || { echo "ERROR: .venv missing. Run 'uv sync' first." >&2; exit 1; }
+source .venv/bin/activate
+echo "Python: $(which python)  $(python -V)"
+
+# Pin SSL_CERT_FILE to the certifi shipped inside this venv. Inherited
+# value from ~/.bashrc points to a path that's broken on compute nodes;
+# certifi's own bundle is guaranteed to exist as long as the venv works.
+export SSL_CERT_FILE="$(python -c 'import certifi; print(certifi.where())')"
+[[ -f "$SSL_CERT_FILE" ]] || { echo "ERROR: SSL_CERT_FILE missing: $SSL_CERT_FILE" >&2; exit 1; }
+echo "SSL_CERT_FILE: $SSL_CERT_FILE"
+
+# ─── prerequisites ──────────────────────────────────────────────────────
+ls /dev/nvidia[0-9]* >/dev/null 2>&1 || { echo "ERROR: no GPU device" >&2; exit 1; }
+[[ -e "$STABLEWM_HOME/datasets/pusht_expert_train.h5" ]] \
+    || { echo "ERROR: $STABLEWM_HOME/datasets/pusht_expert_train.h5 missing" >&2; exit 1; }
+
+# ─── run dir (each sbatch job → its own subdir) ─────────────────────────
+TS=$(date +%Y-%m-%d_%H-%M-%S)
+RUN_DIR="$EXP_ROOT/$RUN_NAME/${TS}_job${SLURM_JOB_ID:-noslurm}"
+mkdir -p "$RUN_DIR" "$EXP_ROOT/slurm_logs"
+
+echo
+echo "════════════════════════════════════════════════════════════════"
+echo "  Launching DINO-WM pretraining"
+echo "    epochs : $EPOCHS"
+echo "    run    : $RUN_NAME"
+echo "    ckpt   : $STABLEWM_HOME/checkpoints/$RUN_NAME/"
+echo "    logs   : $RUN_DIR"
+echo "════════════════════════════════════════════════════════════════"
+
+# ─── launch ─────────────────────────────────────────────────────────────
+START_TIME=$(date +%s)
+
+python scripts/train/prejepa.py \
+    trainer.max_epochs="$EPOCHS" \
+    +subdir="$RUN_NAME" \
+    wandb.enable=true \
+    wandb.project=swm \
+    wandb.entity=kdyun01- \
+    wandb.name="swm__$RUN_NAME" \
+    hydra.run.dir="$RUN_DIR" \
+    "${EXTRA_ARGS[@]}"
+
+# ─── final summary ──────────────────────────────────────────────────────
+ELAPSED=$(( $(date +%s) - START_TIME ))
+echo
+echo "═══════════════════════════════════════════════════════════════════"
+echo "  DONE  ·  total ${ELAPSED}s  ·  job ${SLURM_JOB_ID:-noslurm}"
+echo "  ckpt  : $STABLEWM_HOME/checkpoints/$RUN_NAME/"
+echo "  logs  : $RUN_DIR/"
+echo "═══════════════════════════════════════════════════════════════════"
+ls -lh "$STABLEWM_HOME/checkpoints/$RUN_NAME/" 2>/dev/null | head -10

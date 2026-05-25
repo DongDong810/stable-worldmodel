@@ -100,7 +100,17 @@ def _resolve(name: str, cache_dir: Path) -> tuple[Path, dict]:
       1. ``<cache_dir>/<name>``  as a ``.pt`` file
       2. ``<cache_dir>/<name>``  as a folder
       3. HuggingFace repo (cached locally under ``<cache_dir>/<user>/<repo>/``)
+
+    Optional ``@<spec>`` suffix to pin a specific checkpoint within a folder:
+      - ``my_run@latest``  → highest epoch (default)
+      - ``my_run@best``    → ``weights_best.pt``
+      - ``my_run@15``      → ``weights_epoch_15.pt``
     """
+    # Parse @<spec> suffix
+    prefer = 'latest'
+    if '@' in name and not name.endswith('.pt'):
+        name, prefer = name.rsplit('@', 1)
+
     local = cache_dir / name
 
     # format 1: explicit .pt file
@@ -111,7 +121,7 @@ def _resolve(name: str, cache_dir: Path) -> tuple[Path, dict]:
 
     # format 2: folder containing a .pt and config.json
     if local.is_dir():
-        return _resolve_folder(local)
+        return _resolve_folder(local, prefer=prefer)
 
     # format 3: HuggingFace repo (<user>/<repo>)
     if '/' in name:
@@ -122,18 +132,91 @@ def _resolve(name: str, cache_dir: Path) -> tuple[Path, dict]:
     )
 
 
-def _resolve_folder(folder: Path) -> tuple[Path, dict]:
-    """Load from a folder containing one ``.pt`` file and a ``config.json``."""
+def _resolve_folder(folder: Path, prefer: str = 'latest') -> tuple[Path, dict]:
+    """Load from a folder containing checkpoint files + a config.
+
+    Supports the new run-folder layout (one folder per training run):
+        <folder>/
+        ├── config.{json,yaml}
+        ├── full_state.ckpt              (Lightning resume — optional)
+        ├── weights_epoch_{5,10,15,20}.pt  (per-epoch model weights)
+        └── weights_best.pt               (optional — symlink to "best" epoch)
+
+    Args:
+        folder: The run folder.
+        prefer: Selection policy.
+            - ``'latest'`` (default): highest-numbered ``weights_epoch_<N>.pt``.
+            - ``'best'``:   ``weights_best.pt``.
+            - ``<int>`` (or its string form): ``weights_epoch_<int>.pt``.
+
+    Falls back through the priority list if the preferred option is missing.
+    Backward compatible with the old "one .pt per folder" layout.
+    """
+    if not folder.is_dir():
+        raise FileNotFoundError(f'Folder not found: {folder}')
+
+    # Explicit epoch selection takes precedence.
+    spec = str(prefer).lower()
+    if spec.isdigit():
+        target = folder / f'weights_epoch_{spec}.pt'
+        if target.exists():
+            logging.info(f'Loading {target.name} from {folder}')
+            return target, _load_config(folder)
+        raise FileNotFoundError(
+            f'Requested epoch {spec} not found in {folder} '
+            f'(weights_epoch_{spec}.pt missing).'
+        )
+
+    # 'best' takes weights_best.pt
+    if spec == 'best':
+        best = folder / 'weights_best.pt'
+        if best.exists():
+            logging.info(f'Loading weights_best.pt from {folder}')
+            return best, _load_config(folder)
+        raise FileNotFoundError(f'weights_best.pt not found in {folder}')
+
+    # 'latest' (default) — auto-priority chain
+    # 1. weights_best.pt wins
+    best = folder / 'weights_best.pt'
+    if best.exists():
+        logging.info(f'Loading weights_best.pt from {folder}')
+        return best, _load_config(folder)
+
+    # 2. weights_epoch_<N>.pt — pick highest N
+    epoch_pts = sorted(
+        folder.glob('weights_epoch_*.pt'),
+        key=lambda p: int(p.stem.rsplit('_', 1)[-1]),
+    )
+    if epoch_pts:
+        chosen = epoch_pts[-1]
+        logging.info(f'Loading {chosen.name} from {folder}')
+        return chosen, _load_config(folder)
+
+    # 3. Any single .pt
     pt_files = list(folder.glob('*.pt'))
-    if not pt_files:
-        raise FileNotFoundError(f'No .pt file found in {folder}')
+    if len(pt_files) == 1:
+        logging.info(f'Loading {pt_files[0].name} from {folder}')
+        return pt_files[0], _load_config(folder)
     if len(pt_files) > 1:
         raise ValueError(
-            f'Ambiguous checkpoint: multiple .pt files in {folder}. '
-            'Specify the file directly.'
+            f'Ambiguous checkpoint: multiple .pt files in {folder} '
+            f'and none match the expected naming. Found: '
+            f'{[p.name for p in pt_files]}'
         )
-    logging.info(f'Loading checkpoint from folder {folder}...')
-    return pt_files[0], _load_config(folder)
+
+    # 4. Lightning .ckpt (full state) — not directly loadable by load_pretrained
+    #    because state_dict is nested under "state_dict" key, but at least
+    #    surface a clearer error.
+    ckpt_files = list(folder.glob('*.ckpt'))
+    if ckpt_files:
+        raise FileNotFoundError(
+            f'No model-weights .pt in {folder}, only .ckpt: '
+            f'{[p.name for p in ckpt_files]}. The .ckpt is a Lightning '
+            'full-state checkpoint (model + optimizer); extract the model '
+            'state_dict to a .pt before loading via this API.'
+        )
+
+    raise FileNotFoundError(f'No checkpoint file found in {folder}')
 
 
 def _resolve_hf(repo_id: str, cache_dir: Path) -> tuple[Path, dict]:
@@ -172,11 +255,31 @@ def _download(url: str, dest: Path) -> None:
 
 
 def _load_config(folder: Path) -> dict:
-    config_path = folder / 'config.json'
-    if not config_path.exists():
-        raise FileNotFoundError(f'config.json not found in {folder}')
-    with open(config_path) as f:
-        return json.load(f)
+    """Load config.json (preferred). Fall back to config.yaml for runs trained
+    by the new prejepa.py layout (which writes both).
+
+    Note: config.yaml may contain Hydra interpolations like ``${eval:...}``
+    that require resolvers registered at training time. We try ``resolve=True``
+    first; on resolver failure (e.g., legacy training run), fall back to
+    ``resolve=False`` so callers at least get the literal config dict.
+    """
+    json_path = folder / 'config.json'
+    if json_path.exists():
+        with open(json_path) as f:
+            return json.load(f)
+    yaml_path = folder / 'config.yaml'
+    if yaml_path.exists():
+        from omegaconf import OmegaConf
+        cfg_oc = OmegaConf.load(str(yaml_path))
+        try:
+            return OmegaConf.to_container(cfg_oc, resolve=True)
+        except Exception as e:
+            logging.warning(
+                f'Failed to resolve interpolations in {yaml_path}: {e}. '
+                'Returning unresolved dict.'
+            )
+            return OmegaConf.to_container(cfg_oc, resolve=False)
+    raise FileNotFoundError(f'config.{{json,yaml}} not found in {folder}')
 
 
 __all__ = ['load_pretrained', 'save_pretrained']

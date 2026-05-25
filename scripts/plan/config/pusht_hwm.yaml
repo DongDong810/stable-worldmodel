@@ -1,0 +1,87 @@
+# HWM hierarchical-CEM evaluation on Push-T (paper Table 10, d=50 default).
+#
+# Mirrors `pusht.yaml` but switches `solver: hierarchical_cem` and sets
+# `model_kind: hwm` so eval_wm.py loads via load_hwm_from_run.
+
+defaults:
+  - launcher: local
+  - solver: hierarchical_cem            # NEW (paper Table 10)
+  - _self_
+
+# Tells eval_wm.py to use load_hwm_from_run instead of load_dinowm_from_run.
+model_kind: hwm
+
+world:
+  env_name: swm/PushT-v1
+  num_envs: ${eval.num_eval}
+  max_episode_steps: ???                # >= eval_budget
+  history_size: 1
+  frame_skip: 1
+
+dataset:
+  stats: ${eval.dataset_name}
+  keys_to_cache:
+    - action
+    - proprio
+    - state
+
+seed: 42
+policy: random                          # ckpt folder under $STABLEWM_HOME/checkpoints/
+policy_epoch: latest
+save_videos: true
+
+# LOW-level plan length and replan stride. Paper Table 10 (Push-T): k=5,
+# pred_h=5. PlanConfig.horizon -> LOW horizon; receding_horizon -> k.
+# action_block: dino_wm convention (one "step" = `frameskip` raw actions).
+plan_config:
+  horizon: 5                            # [paper Table 10] pred_h=5
+  receding_horizon: 5                   # [paper Table 10] k=5
+  action_block: 5                       # frameskip
+
+# evaluation from dataset (replay expert trajectories)
+eval:
+  num_eval: 50
+  # d=50 default — switch to 25 / 75 by overriding goal_offset_steps and
+  # the matching solver yaml at the CLI:
+  #   solver=hierarchical_cem solver.high_solver.num_samples=900 ...
+  goal_offset_steps: 50                 # [paper §3.2] d=50 for headline number
+  eval_budget: 50
+  img_size: 224
+  dataset_name: pusht_expert_train
+  callables:
+    - method: _set_state
+      args:
+        state:
+          value: state
+    - method: _set_goal_state
+      args:
+        goal_state:
+          value: goal_state
+
+compile: false
+bf16: false
+
+# Auto-empirical CEM cold-start prior for the HIGH solver.
+# When `enabled: true`, eval_wm.py runs the trained ActionEncoder over
+# `num_batches` val batches BEFORE solver instantiation, computes per-dim
+# z_macro mean / std, and injects them into solver.high_solver.prior_mean
+# / prior_std. The HIGH CEM then samples from N(prior_mean_d, prior_std_d)
+# instead of N(0, var_scale=1).
+#
+# This is the recurring root cause of HWM Push-T planning failure
+# (CLAUDE.md §8 2026-05-12 + 2026-05-24 entries): trained z_macro
+# marginal std is 0.2~0.6, not 1.0; mean is offset by up to ±0.5; the
+# default N(0,1) cold start is therefore out of distribution.
+#
+# HWM_PLDM (Zhang 2025) reference does the same thing automatically via
+# `compute_l2_latent_bounds` (pldm_envs/utils/normalizer.py:448-560).
+# Off here only for byte-for-byte reproducibility of the failing
+# baseline; turn ON for any new HWM-class run.
+auto_z_prior:
+  enabled: true                          # cold-start CEM from empirical posterior
+  num_batches: 32                        # ~4k z_macro samples is plenty for marginal stats
+
+output:
+  filename: pusht_hwm_results.txt
+  # See pusht.yaml for save_mode semantics.
+  save_mode: end
